@@ -70,10 +70,11 @@ std::optional<SSLString> AESKey::encryptBlob(const SSLString &data) noexcept {
 std::optional<SSLString> AESKey::decryptBlob(SSLString &data) noexcept {
   AESIV iv{};
   AESTAG tag{};
-  if (data._length < IV_SIZE + TAG_SIZE)
+  if (data._length <= IV_SIZE + TAG_SIZE)
     return std::nullopt;
 
   const uint32_t size = data._length - IV_SIZE - TAG_SIZE;
+
   memcpy(iv.data(), data._data, IV_SIZE);
   memcpy(tag.data(), data._data + IV_SIZE + size, TAG_SIZE);
   AESCtxPtr ctx = loadDecryptCtx(iv);
