@@ -121,6 +121,17 @@ struct SSLString {
     }
     memcpy(const_cast<unsigned char *>(this->_data), v.data(), this->_length);
   }
+  constexpr explicit SSLString(const std::span<const unsigned char> v) noexcept
+      : _length(v.size()) {
+    if (this->_data =
+            static_cast<unsigned char *>(OPENSSL_malloc(this->_length));
+        this->_data == nullptr) {
+      std::println("Unable to allocate memory for cipherText blob: {}",
+                   this->_length);
+      ERR_print_errors_fp(stderr);
+    }
+    memcpy(const_cast<unsigned char *>(this->_data), v.data(), this->_length);
+  }
   constexpr explicit SSLString(const std::span<unsigned char> v) noexcept
       : _length(v.size()) {
     if (this->_data =
@@ -131,6 +142,17 @@ struct SSLString {
       ERR_print_errors_fp(stderr);
     }
     memcpy(const_cast<unsigned char *>(this->_data), v.data(), this->_length);
+  }
+  std::optional<SSLString> split(const size_t pos) noexcept {
+    if (pos == 0 || pos >= this->_length)
+      return std::nullopt;
+    const std::span<const unsigned char> view{&this->_data[pos],
+                                              this->_length - pos};
+    SSLString str = SSLString(view);
+    // memset((void *)&this->_data[pos], 0, this->_length - pos);
+    // Maybe memset?
+    this->_length = pos;
+    return str;
   }
 
   // explicit SSLString(const SSLString &other) noexcept :
@@ -177,7 +199,7 @@ struct SSLString {
   operator unsigned char const *() const noexcept { return this->_data; }
   operator bool() const noexcept { return this->_data != nullptr; }
   const unsigned char *_data = nullptr;
-  const size_t _length = 0;
+  size_t _length = 0;
 };
 class SSLView {
   class ControlBlock {

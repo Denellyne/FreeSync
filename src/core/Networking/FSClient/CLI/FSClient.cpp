@@ -1,16 +1,13 @@
 #include "FSClient.h"
-#include "../../../Compressor/Compressor.h"
-#include "../../../Node/Node.h"
 #include <arpa/inet.h>
 #include <cassert>
 #include <fcntl.h>
 #include <filesystem>
 #include <netinet/in.h>
 #include <print>
+#include <ranges>
 #include <sys/mman.h>
 #include <utility>
-
-using std::filesystem::file_size;
 
 FSClient::FSClient(const std::string_view ip) noexcept {
 
@@ -25,28 +22,22 @@ FSClient::FSClient(const std::string_view ip) noexcept {
   this->_serverAddr.sin_port = htons(PORT);
   this->_serverAddr.sin_addr.s_addr = inet_addr(ip.data());
   FSClient::getIp(ip);
-
-  this->_private = std::make_unique<RSAKey>(getCanonicalPath(PKEY_PATH), true);
-  if (!this->_private || !this->_private->isOk()) {
-    std::println("Unable to load private key");
-    exit(EXIT_FAILURE);
-  }
 }
-FSClient::FSManagerSocket::FSManagerSocket(std::string &&file,
-                                           std::string &&fsPath,
-                                           const uint64_t nodeId)
-    : _file(file), _fsPath(fsPath), _nodeId(nodeId) {
-
-  this->_serverAddr.sin_family = AF_INET;
-  this->_serverAddr.sin_port = htons(FSMANAGER_PORT);
-  this->_serverAddr.sin_addr.s_addr = inet_addr(FSClient::getIp().data());
-
-  this->_private = std::make_unique<RSAKey>(getCanonicalPath(PKEY_PATH), true);
-  if (!this->_private || !this->_private->isOk()) {
-    std::println("Unable to load private key");
-    exit(EXIT_FAILURE);
-  }
-}
+// FSClient::FSManagerSocket::FSManagerSocket(std::string &&file,
+//                                            std::string &&fsPath,
+//                                            const uint64_t nodeId)
+//     : _file(file), _fsPath(fsPath), _nodeId(nodeId) {
+//
+//   this->_serverAddr.sin_family = AF_INET;
+//   this->_serverAddr.sin_port = htons(FSMANAGER_PORT);
+//   this->_serverAddr.sin_addr.s_addr = inet_addr(FSClient::getIp().data());
+//
+//   this->_private = std::make_unique<RSAKey>(getCanonicalPath(PKEY_PATH),
+//   true); if (!this->_private || !this->_private->isOk()) {
+//     std::println("Unable to load private key");
+//     exit(EXIT_FAILURE);
+//   }
+// }
 
 std::expected<bool, std::string_view>
 FSClient::validateCommand(const SSLString &command) noexcept {
@@ -132,9 +123,10 @@ FSClient::validateCommand(const SSLString &command) noexcept {
 
   return true;
 }
-bool FSClient::handleSendFile(
+FSCommunicator::Task<bool> FSClient::handleSendFile(
     const std::span<const unsigned char> dataView) noexcept {
 
+  namespace fs = std::filesystem;
   auto split =
       std::string{dataView.cbegin(), dataView.cend()} | std::views::split(' ') |
       std::views::transform([](auto &&rg) { return std::string_view{rg}; }) |
@@ -157,10 +149,11 @@ bool FSClient::handleSendFile(
     raw += isExecutable;
   }
 
-  if (StringOpt msgOpt = issueCommandRead(SSLString(FSCodeStr(STRU) + raw));
+  if (StringOpt msgOpt =
+          co_await issueCommandRead(SSLString(FSCodeStr(STRU) + raw));
       !msgOpt.has_value()) {
     std::println("Unable to get the server answer, closing connection");
-    return false;
+    co_return false;
   } else {
     const SSLString msg = std::move(msgOpt.value());
     if (const FSCode answer =
@@ -169,31 +162,32 @@ bool FSClient::handleSendFile(
       const std::string msg = msgOpt->toString();
       std::println("{}",
                    std::string(msg.cbegin() + COMMAND_LENGTH + 1, msg.cend()));
-      return false;
+      co_return false;
     } else {
       if (msg._length != COMMAND_LENGTH + 1 + PTR_SIZE) {
         std::println("Message isn't the node id");
-        return false;
+        co_return false;
       }
       if (const auto idOpt = ptrToNumber(std::span<const unsigned char>(
               msg._data + COMMAND_LENGTH + 1, PTR_SIZE));
           !idOpt.has_value()) {
         std::println("Unable to get node id");
-        return false;
+        co_return false;
       } else {
         const uint64_t nodeId = idOpt.value();
         for (const auto &[file, fsPath] : split) {
           this->_pool.enqueue([nodeId, file, fsPath] {
-            sendFile(file, fsPath, nodeId);
+            // sendFile(file, fsPath, nodeId);
           }); // add a way to see if it sent or not
         }
       }
     }
   }
-  return true;
+  co_return true;
 }
 
-bool FSClient::processCommand(const SSLString &command) noexcept {
+FSCommunicator::Task<bool>
+FSClient::processCommand(SSLString &&command) noexcept {
 
   const uint32_t dataViewLength = command._length - COMMAND_LENGTH - 1;
 
@@ -201,10 +195,24 @@ bool FSClient::processCommand(const SSLString &command) noexcept {
       command._data + COMMAND_LENGTH + 1, dataViewLength);
   const FSCode c =
       FSStrCode(std::string_view((char *)command._data, command._length));
+  const uint32_t id = this->_ids.fetch_add(1);
   switch (c) {
+  case PING:
+    sleep(15);
+    if (StringOpt msgOpt = co_await issueCommandRead(std::move(command));
+        !msgOpt.has_value()) {
+      std::println("Unable to get the server answer, closing connection");
+      co_return false;
+    } else {
+      const std::string msg = msgOpt->toString();
+      std::println("{}",
+                   std::string(msg.cbegin() + COMMAND_LENGTH + 1, msg.cend()));
+    }
+    break;
+
   default:
     std::println("Illegal instruction");
-    return false;
+    co_return false;
   case RETR: {
 
     std::vector<std::string> split =
@@ -213,25 +221,26 @@ bool FSClient::processCommand(const SSLString &command) noexcept {
         std::views::transform([](auto &&rg) { return std::string_view{rg}; }) |
         std::ranges::to<std::vector<std::string>>();
 
-    if (!this->writeToSocketAES(this->_fd,
-                                SSLString(FSCodeStr(RETR) + ' ' + split[0]))) {
+    if (co_await FSCommunicator::getCommunicator().writeSocket(
+            this->_fd, id, SSLString(FSCodeStr(RETR) + ' ' + split[0]))) {
       std::println("Unable to send request to server");
-      return false;
+      co_return false;
     }
-    return downloadFile(split[1]);
+    co_return co_await downloadFile(split[1], id);
 
   } break;
   case STRU:
-    return this->handleSendFile(dataView);
+    co_return co_await this->handleSendFile(dataView);
     break;
   case QUIT:
   case ITER:
   case LIST:
   case DEL:
   case ATTR:
-    if (StringOpt msgOpt = issueCommandRead(command); !msgOpt.has_value()) {
+    if (StringOpt msgOpt = co_await issueCommandRead(std::move(command));
+        !msgOpt.has_value()) {
       std::println("Unable to get the server answer, closing connection");
-      return false;
+      co_return false;
     } else {
       const std::string msg = msgOpt->toString();
       std::println("{}",
@@ -239,122 +248,132 @@ bool FSClient::processCommand(const SSLString &command) noexcept {
     }
     break;
   }
-  return true;
+  co_return true;
 }
 
-void FSClient::FSManagerSocket::run() noexcept {
-  if (!connect()) {
-    std::println("Unable to connect to the server");
-    return;
+// void FSClient::FSManagerSocket::run() noexcept {
+//   if (!connect()) {
+//     std::println("Unable to connect to the server");
+//     return;
+//   }
+//
+//   std::println("Sending {}", this->_file);
+//
+//   const size_t fileSize = file_size(this->_file);
+//   if (int fd = open(this->_file.c_str(), O_RDONLY, 0); fd < 0) {
+//     std::cerr << "Unable to open file " << this->_file << "\n";
+//     return;
+//   } else {
+//     unsigned char *buf = static_cast<unsigned char *>(
+//         mmap(nullptr, fileSize, PROT_READ, MAP_FILE | MAP_SHARED, fd, 0));
+//     madvise(buf, fileSize, MADV_SEQUENTIAL);
+//     std::span<unsigned char> data(buf, fileSize);
+//     const std::string hash = Node::hash(data);
+//     Compressor c(data);
+//     if (const SSLString msg = SSLString(this->_file);
+//         !this->writeToSocketAES(this->_fd, msg)) {
+//       std::println("Failed to send a packet to the server");
+//       return;
+//     }
+//
+//     std::array<unsigned char, PTR_SIZE> ptrArray = ptrToArray(this->_nodeId);
+//     if (const SSLString packetMsg = SSLString(ptrArray);
+//         !this->writeToSocketAES(this->_fd, packetMsg))
+//       return;
+//
+//     while (!c._finished) {
+//       const std::string dataHeader = FSCodeStr(DATA);
+//       std::vector<unsigned char> buf;
+//       if (!c.compressData(buf)) {
+//         std::println("Unable to compress chunk");
+//         return;
+//       }
+//       buf.insert(buf.begin(), dataHeader.begin(), dataHeader.end());
+//
+//       if (const SSLString msg = SSLString(buf);
+//           !this->writeToSocketAES(this->_fd, msg)) {
+//         std::println("Failed to send a packet to the server");
+//         return;
+//       }
+//     }
+//     if (const SSLString msg = SSLString(FSCodeStr(OK));
+//         !this->writeToSocketAES(this->_fd, msg)) {
+//       std::println("Failed to send a packet to the server");
+//       return;
+//     }
+//     std::println("Finished sending file");
+//
+//     if (const SSLString hashMsg = SSLString(hash);
+//         !this->writeToSocketAES(this->_fd, hashMsg)) {
+//       std::println("Unable to send hash to server");
+//       return;
+//     }
+//
+//     if (StringOpt msgOpt = readSocketAES(this->_fd); !msgOpt.has_value()) {
+//       std::println("Unable to get the server answer, closing connection");
+//       return;
+//     } else {
+//       const SSLString msg = std::move(msgOpt.value());
+//       if (const FSCode answer =
+//               FSStrCode(std::string_view((char *)msg._data, msg._length));
+//           answer != OK) {
+//         std::println("Hash was different");
+//         return;
+//       }
+//
+//       std::println("Sent the file successfully");
+//     }
+//     munmap(buf, fileSize);
+//     close(fd);
+//   }
+// }
+
+// void FSClient::sendFile(std::string file, std::string fsPath,
+//                         const uint64_t nodeId) noexcept {
+//   FSManagerSocket manager(std::move(file), std::move(fsPath), nodeId);
+//   manager.run();
+// }
+FSCommunicator::DetachedTask process(std::atomic_bool &shouldRun,
+                                     std::string &&str,
+                                     FSClient *client) noexcept {
+  if (shouldRun.load(std::memory_order_seq_cst) == false)
+    co_return;
+  SSLString command(str);
+  if (auto valOpt = FSClient::validateCommand(command);
+      command._length < 3 || !valOpt.has_value()) {
+    std::println("{}", valOpt.error_or("Command was too short"));
+    co_return;
   }
-
-  std::println("Sending {}", this->_file);
-
-  const size_t fileSize = file_size(this->_file);
-  if (int fd = open(this->_file.c_str(), O_RDONLY, 0); fd < 0) {
-    std::cerr << "Unable to open file " << this->_file << "\n";
-    return;
-  } else {
-    unsigned char *buf = static_cast<unsigned char *>(
-        mmap(nullptr, fileSize, PROT_READ, MAP_FILE | MAP_SHARED, fd, 0));
-    madvise(buf, fileSize, MADV_SEQUENTIAL);
-    std::span<unsigned char> data(buf, fileSize);
-    const std::string hash = Node::hash(data);
-    Compressor c(data);
-    if (const SSLString msg = SSLString(this->_file);
-        !this->writeToSocketAES(this->_fd, msg)) {
-      std::println("Failed to send a packet to the server");
-      return;
-    }
-
-    std::array<unsigned char, PTR_SIZE> ptrArray = ptrToArray(this->_nodeId);
-    if (const SSLString packetMsg = SSLString(ptrArray);
-        !this->writeToSocketAES(this->_fd, packetMsg))
-      return;
-
-    while (!c._finished) {
-      const std::string dataHeader = FSCodeStr(DATA);
-      std::vector<unsigned char> buf;
-      if (!c.compressData(buf)) {
-        std::println("Unable to compress chunk");
-        return;
-      }
-      buf.insert(buf.begin(), dataHeader.begin(), dataHeader.end());
-
-      if (const SSLString msg = SSLString(buf);
-          !this->writeToSocketAES(this->_fd, msg)) {
-        std::println("Failed to send a packet to the server");
-        return;
-      }
-    }
-    if (const SSLString msg = SSLString(FSCodeStr(OK));
-        !this->writeToSocketAES(this->_fd, msg)) {
-      std::println("Failed to send a packet to the server");
-      return;
-    }
-    std::println("Finished sending file");
-
-    if (const SSLString hashMsg = SSLString(hash);
-        !this->writeToSocketAES(this->_fd, hashMsg)) {
-      std::println("Unable to send hash to server");
-      return;
-    }
-
-    if (StringOpt msgOpt = readSocketAES(this->_fd); !msgOpt.has_value()) {
-      std::println("Unable to get the server answer, closing connection");
-      return;
-    } else {
-      const SSLString msg = std::move(msgOpt.value());
-      if (const FSCode answer =
-              FSStrCode(std::string_view((char *)msg._data, msg._length));
-          answer != OK) {
-        std::println("Hash was different");
-        return;
-      }
-
-      std::println("Sent the file successfully");
-    }
-    munmap(buf, fileSize);
-    close(fd);
-  }
+  shouldRun.store(co_await client->processCommand(std::move(command)),
+                  std::memory_order_seq_cst);
 }
-
-void FSClient::sendFile(std::string file, std::string fsPath,
-                        const uint64_t nodeId) noexcept {
-  FSManagerSocket manager(std::move(file), std::move(fsPath), nodeId);
-  manager.run();
-}
-
-void FSClient::run() noexcept {
-  if (!connect()) {
+FSCommunicator::DetachedTask FSClient::run() noexcept {
+  if (co_await connect() == false) {
     std::println("Unable to connect to server");
-    return;
+    co_return;
   }
 
-  volatile bool shouldRun = true;
-  while (shouldRun) {
+  std::atomic_bool shouldRun = true;
+  while (shouldRun.load(std::memory_order_seq_cst)) {
     std::string str;
     if (!std::getline(std::cin, str))
       break;
 
-    SSLString command(str);
-    if (auto valOpt = validateCommand(command);
-        command._length < 3 || !valOpt.has_value()) {
-      std::println("{}", valOpt.error_or("Command was too short"));
-      continue;
-    }
+    ThreadPool::getPool().enqueue(
+        [&shouldRun, msg = std::move(str), this]() mutable {
+          process(shouldRun, std::move(msg), this);
+        });
 
-    if (!this->_aes) {
-      std::println("Should be in AES, something terribly wrong has happend");
-      return;
-    }
-    this->_aesLifetime++;
-    if (this->_aesLifetime == 0)
-      shouldRun = this->invalidateAES() && this->switchAES();
-
-    if (!shouldRun)
-      break;
-
-    this->processCommand(command);
+    // if (!this->_aes) {
+    //   std::println("Should be in AES, something terribly wrong has happend");
+    //   return;
+    // }
+    // this->_aesLifetime++;
+    // if (this->_aesLifetime == 0)
+    //   shouldRun = this->invalidateAES() && this->switchAES();
+    //
+    // if (!shouldRun)
+    //   break;
   }
+  this->_pool.shutdown();
 }

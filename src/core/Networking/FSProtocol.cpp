@@ -15,7 +15,7 @@ bool FSProtocol::writePrimitive(const int fd, void *data,
     if (res > 0) [[likely]]
       idx += res;
     else if (res <= 0) {
-      if (errno == EINTR)
+      if (errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR)
         continue;
 
       perror("Send");
@@ -56,7 +56,7 @@ bool FSProtocol::writeToSocket(const int fd, const SSLString &data) noexcept {
   return false;
 }
 
-bool FSProtocol::writeToSocketAES(const int fd,
+bool FSProtocol::writeToSocketAES(const int fd, const uint32_t id,
                                   const SSLString &data) noexcept {
   assert(fd >= 0);
   if (this->_aes == nullptr) [[unlikely]] {
@@ -66,11 +66,14 @@ bool FSProtocol::writeToSocketAES(const int fd,
   if (auto blob = this->_aes->encryptBlob(data); blob.has_value()) [[likely]] {
     const SSLString str = std::move(blob.value());
 
-    alignas(ALIGNMENT) std::array<unsigned char, LENGTH_SIZE> sizeArray =
+    alignas(ALIGNMENT) const std::array<unsigned char, LENGTH_SIZE> idArray =
+        toArray(id);
+    alignas(ALIGNMENT) const std::array<unsigned char, LENGTH_SIZE> sizeArray =
         toArray(str._length);
-    std::vector<unsigned char> packet(sizeArray.begin(), sizeArray.end());
+    std::vector<unsigned char> packet(idArray.begin(), idArray.end());
+    packet.insert(packet.end(), sizeArray.cbegin(), sizeArray.cend());
     packet.resize(packet.size() + str._length, 0);
-    memcpy(&packet[LENGTH_SIZE], str._data, str._length);
+    memcpy(&packet[2 * LENGTH_SIZE], str._data, str._length);
     auto sigOpt = this->_private->signBlob(data);
     if (!sigOpt.has_value()) [[unlikely]]
       return false;
@@ -93,19 +96,20 @@ StringOpt FSProtocol::readSocketAES(const int fd) noexcept {
   StringOpt strOpt = readSocket(fd);
   if (!strOpt.has_value()) [[unlikely]]
     return std::nullopt;
-  alignas(ALIGNMENT) std::vector<unsigned char> sig(RSA_SIGNING_LENGTH);
-  if (!readPacket(fd, sig.data(), RSA_SIGNING_LENGTH)) [[unlikely]]
-    return std::nullopt;
-
-  if (auto sslOpt = this->_aes->decryptBlob(strOpt.value());
-      !sslOpt.has_value()) [[unlikely]]
+  SSLString str = std::move(strOpt.value());
+  if (const StringOpt sigOpt = str.split(str._length - RSA_SIGNING_LENGTH);
+      !sigOpt.has_value())
     return std::nullopt;
   else {
-    SSLString ssl = std::move(sslOpt.value());
-    const SSLString signature = SSLString(sig);
-    if (!this->_public->validateBlob(ssl, signature)) [[unlikely]]
+    if (auto sslOpt = this->_aes->decryptBlob(str); !sslOpt.has_value())
+        [[unlikely]]
       return std::nullopt;
-    return ssl;
+    else {
+      SSLString ssl = std::move(sslOpt.value());
+      if (!this->_public->validateBlob(ssl, sigOpt.value())) [[unlikely]]
+        return std::nullopt;
+      return ssl;
+    }
   }
 }
 StringOpt FSProtocol::readSocketRSA(const int fd) noexcept {
@@ -114,20 +118,32 @@ StringOpt FSProtocol::readSocketRSA(const int fd) noexcept {
   StringOpt strOpt = readSocket(fd);
   if (!strOpt.has_value()) [[unlikely]]
     return std::nullopt;
-  alignas(ALIGNMENT) std::vector<unsigned char> sig(RSA_SIGNING_LENGTH);
-  if (!readPacket(fd, sig.data(), RSA_SIGNING_LENGTH)) [[unlikely]]
-    return std::nullopt;
 
-  if (auto sslOpt = this->_private->decryptBlob(strOpt.value());
-      !sslOpt.has_value()) [[unlikely]]
+  SSLString str = std::move(strOpt.value());
+  if (const StringOpt sigOpt = str.split(str._length - RSA_SIGNING_LENGTH);
+      !sigOpt.has_value())
     return std::nullopt;
   else {
-    SSLString ssl = std::move(sslOpt.value());
-    const SSLString signature = SSLString(sig);
-    if (!this->_public->validateBlob(ssl, signature)) [[unlikely]]
+    if (auto sslOpt = this->_private->decryptBlob(str); !sslOpt.has_value())
+        [[unlikely]]
       return std::nullopt;
-    return ssl;
+    else {
+      SSLString ssl = std::move(sslOpt.value());
+      if (!this->_public->validateBlob(ssl, sigOpt.value())) [[unlikely]]
+        return std::nullopt;
+      return ssl;
+    }
   }
+  // if (auto sslOpt = this->_private->decryptBlob(strOpt.value());
+  //     !sslOpt.has_value()) [[unlikely]]
+  //   return std::nullopt;
+  // else {
+  //   SSLString ssl = std::move(sslOpt.value());
+  //   const SSLString signature = SSLString(sig);
+  //   if (!this->_public->validateBlob(ssl, signature)) [[unlikely]]
+  //     return std::nullopt;
+  //   return ssl;
+  // }
 }
 
 bool FSProtocol::readPacket(const int fd, void *data,
@@ -137,15 +153,16 @@ bool FSProtocol::readPacket(const int fd, void *data,
 
   memset(data, 0, numBytes);
   do {
-    const size_t valRead =
+    const ssize_t valRead =
         read(fd, static_cast<unsigned char *>(data) + bytesRead,
              numBytes - bytesRead);
     if (valRead > 0) [[likely]]
       bytesRead += valRead;
-    else if (valRead == 0)
+    else if (valRead == 0) {
+      std::println("Connection silently failed");
       return false;
-    else {
-      if (errno == EINTR)
+    } else {
+      if (errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR)
         continue;
       perror("Read error");
       return false;
@@ -163,7 +180,7 @@ StringOpt FSProtocol::readSocket(const int fd) noexcept {
       [[unlikely]]
     return std::nullopt;
   else {
-    const uint32_t size = sizeOpt.value();
+    const uint32_t size = sizeOpt.value() + RSA_SIGNING_LENGTH;
     std::vector<unsigned char> data(size, 0);
     if (!readPacket(fd, data.data(), size)) [[unlikely]] {
       std::println("Unable to read packet\n");

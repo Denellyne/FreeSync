@@ -1,8 +1,7 @@
 #pragma once
-#include "../FSManager/FSManager.h"
 #include "../FSProtocol.h"
 #include "../ThreadPool/ThreadPool.hpp"
-#include "FSConnection.hpp"
+#include "FSCommunicator/FSCommunicator.h"
 #include <atomic>
 #include <cmath>
 #include <netinet/in.h>
@@ -21,26 +20,34 @@ public:
     this->_serverFD = -1;
   }
   void run() noexcept;
-  static void handleConnection(const int fd, const std::atomic_bool &running,
-                               FSManager &manager) noexcept;
+  static void handleConnection(const int fd,
+                               const std::atomic_bool &running) noexcept;
 
   operator bool() const noexcept { return !this->_error; }
 
 private:
-  class Connection final : public FSConnection {
+  class Connection {
   public:
     Connection() = delete;
-    Connection(const int fd, FSManager &manager) noexcept;
+    Connection(const int fd) noexcept;
     ~Connection() noexcept {
-      if (this->_requestId > 0)
-        const bool _ = this->_manager.removeDeadConnection(this->_requestId);
+      // if (this->_requestId > 0)
+      // const bool _ = this->_manager.removeDeadConnection(this->_requestId);
       std::println("Closing connection of sock:{}", this->_fd);
       close(this->_fd);
     }
-    void setBusy() noexcept { this->_busy.store(true); }
+    void setBusy(const bool val = true) noexcept { this->_busy.store(val); }
+    void shutdown() noexcept { this->_error.store(true); }
     [[nodiscard]] bool isBusy() const noexcept { return this->_busy.load(); }
-    void run() noexcept override;
+    static FSCommunicator::DetachedTask
+    run(std::shared_ptr<Connection> self) noexcept;
     [[nodiscard]] int getFd() const noexcept { return this->_fd; }
+    [[nodiscard]] constexpr operator bool() const noexcept {
+      return !this->_error.load();
+    }
+    [[nodiscard]] constexpr bool error() const noexcept {
+      return this->_error.load();
+    }
 
   private:
     [[nodiscard]] static std::string
@@ -52,8 +59,8 @@ private:
       return std::to_string(std::ceil(mantissa * 10.) / 10.) + "BKMGTPE"[o];
     }
 
-    bool interpretCommand(const SSLString &command) noexcept;
-    bool interpretCommandRSA(const SSLString &command) noexcept;
+    FSCommunicator::Task<bool> interpretCommand(const SSLString &command,
+                                                const uint32_t id) noexcept;
     bool changeTimeout() {
       struct timeval timeout;
       timeout.tv_sec = 60 * 3;
@@ -94,12 +101,12 @@ private:
       return true;
     }
 
+    int _fd = -1;
+    std::atomic_bool _error = false;
     std::atomic_bool _busy = false;
     uint64_t _requestId = 0;
-    FSManager &_manager;
   };
-  ThreadPool _pool{maxThreads()};
-  FSManager _manager;
+  ThreadPool &_pool = ThreadPool::getPool();
   std::atomic_bool &_running;
   int _serverFD = -1;
   struct sockaddr_in _sockAddr;

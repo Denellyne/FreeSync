@@ -1,16 +1,16 @@
 #pragma once
-#include "../FSProtocol.h"
+#include "FSCommunicator/FSCommunicator.h"
 #include <netinet/in.h>
 #include <unistd.h>
 
-class FSClientI : public FSProtocol {
+class FSClientI {
 public:
   FSClientI() = default;
   FSClientI &operator=(FSClientI &&other) noexcept {
     std::swap(this->_serverAddr, other._serverAddr);
     std::swap(this->_fd, other._fd);
-    std::swap(this->_private, other._private);
-    std::swap(this->_public, other._public);
+    // std::swap(this->_private, other._private);
+    // std::swap(this->_public, other._public);
 
     return *this;
   };
@@ -20,10 +20,13 @@ public:
     this->_fd = -1;
   }
 
-  bool connect() noexcept;
-  std::optional<SSLString> issueCommandRead(const SSLString &command) noexcept;
-  bool issueCommand(const SSLString &command) noexcept;
-  bool downloadFile(const std::string_view outPath) noexcept;
+  FSCommunicator::Task<bool> connect() noexcept;
+  FSCommunicator::Task<StringOpt>
+  issueCommandRead(SSLString &&command) noexcept;
+  FSCommunicator::Task<bool> issueNewCommand(SSLString &&command,
+                                             uint32_t &id) noexcept;
+  FSCommunicator::Task<bool> downloadFile(const std::string_view outPath,
+                                          uint32_t id) noexcept;
 
   void disconnect() noexcept {
     if (this->_fd >= 0)
@@ -34,14 +37,18 @@ public:
 protected:
   int _fd = -1;
   struct sockaddr_in _serverAddr;
-  uint8_t _aesLifetime = 0;
-  bool validationStep() noexcept;
-  bool switchAES() noexcept;
-  bool invalidateAES() noexcept;
+  // uint8_t _aesLifetime = 0;
+  // bool invalidateAES() noexcept;
   void sendFile(const std::string &file, const std::string &fsPath,
                 const uint64_t nodeId) const noexcept;
-  constexpr bool checkConnection() noexcept;
+  FSCommunicator::Task<bool> checkConnection() noexcept;
+
+  std::atomic_uint32_t _ids = 1;
 
 private:
-  bool finishDownload(DiskFile &&file, const std::string_view outPath) noexcept;
+  FSCommunicator::Task<bool> finishDownload(DiskFile &&file,
+                                            const std::string_view outPath,
+                                            uint32_t id) noexcept;
+  FSCommunicator::Task<bool> issueCommand(SSLString &&command,
+                                          const uint32_t id) noexcept;
 };

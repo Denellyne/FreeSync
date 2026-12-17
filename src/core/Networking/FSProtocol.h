@@ -1,124 +1,13 @@
 #pragma once
 #include "../DiskObject/DiskFile.hpp"
 #include "../Encrypt/Encrypt.h"
+#include "FSDefines.hpp"
 #include <chrono>
+#include <coroutine>
 #include <cstring>
-#include <optional>
 #include <string>
 #include <sys/socket.h>
-#include <type_traits>
-using StringOpt = std::optional<SSLString>;
-#define PORT 20230
-#define FSMANAGER_PORT 20231
-#define BUFFER_SIZE 512
-#define VALIDATION_LENGTH 48
-#define COMMAND_LENGTH 3
-#define PUBKEY_PATH "/.local/share/freesync/certs/pub.pem"
-#define PKEY_PATH "/.local/share/freesync/certs/priv.pem"
-#define CLIENTS_CERTS_PATH "/.local/share/freesync/clients/"
-#define FSMANAGER_PACKET (64L * 1024L)
-
-enum FSCode : uint16_t {
-  ERR = 100,  // Generic Error command followed by reason
-  QUIT = 101, // Generic close connection command
-  PING = 102, // Generic heartbeat command
-  OK = 200,   // Generic OK Command may contain message
-  LIST = 201, // Start of list of current directory
-  AESK = 202, // Gives the AES-256 key to the other User
-  INV = 203,  // Invalidates the aes encryption
-  DATA = 204, // The packet is a data packet and not a command
-  ITER = 205, // Start of list of current directory
-  AUTH = 300, // Asks for Public Key of Client
-  RETR = 301, // Asks to download file in current directory, RETR file.txt
-  STRU = 302, // Asks to store file in current directory, STRU file.txt
-  DEL = 303,  // Asks to delete file
-  ATTR = 304, // Asks the attributes of a specific file
-  AES = 305,  // Asks the User to generate a new AES key to be used for the
-              // session, either after a set ammount of times the key is used or
-              // for a transfer, there only exists one AES key at a time
-  MOV = 306,  // Moves the file to a new Path
-  HASH = 307, // Asks the hash of a specific file
-  // PUBK = 306, // Sends the public key
-
-};
-// constexpr std::string FSCodeStr(const FSCode code) noexcept {
-//
-//   if (code == OK)
-//     return "OK";
-//   else if (code == QUIT)
-//     return "QUIT";
-//   else if (code == LIST)
-//     return "LIST";
-//   else if (code == AESK)
-//     return "AESK";
-//   else if (code == INV)
-//     return "INV";
-//   else if (code == AUTH)
-//     return "AUTH";
-//   else if (code == RETR)
-//     return "RETR";
-//   else if (code == STRU)
-//     return "STRU";
-//   else if (code == DEL)
-//     return "DEL";
-//   else if (code == ATTR)
-//     return "ATTR";
-//   else if (code == AES)
-//     return "AES";
-//   else if (code == DATA)
-//     return "DATA";
-//   else if (code == MOV)
-//     return "MOV";
-//   // else if (code == PUBK)
-//   //   return "PUBK";
-//
-//   return "ERR";
-// }
-
-constexpr FSCode FSStrCode(const std::string_view command) noexcept {
-  if (command.length() < 3 || (command.length() > 3 && command[3] != ' '))
-    return ERR;
-
-  const std::string_view code = command.substr(0, command.find_first_of(' '));
-  if (code == "200")
-    return OK;
-  if (code == "101")
-    return QUIT;
-  if (code == "102")
-    return PING;
-  if (code == "201")
-    return LIST;
-  if (code == "202")
-    return AESK;
-  if (code == "203")
-    return INV;
-  if (code == "204")
-    return DATA;
-  if (code == "205")
-    return ITER;
-  if (code == "300")
-    return AUTH;
-  if (code == "301")
-    return RETR;
-  if (code == "302")
-    return STRU;
-  if (code == "303")
-    return DEL;
-  if (code == "304")
-    return ATTR;
-  if (code == "305")
-    return AES;
-  if (code == "306")
-    return MOV;
-  if (code == "307")
-    return HASH;
-
-  return ERR;
-}
-
-constexpr std::string FSCodeStr(const FSCode code) noexcept {
-  return std::to_string(code);
-}
+#include <utility>
 
 struct Request {
   enum OP : uint8_t { ADD, DELETE } type = ADD;
@@ -155,26 +44,7 @@ struct Request {
 };
 class FSProtocol {
 public:
-  ~FSProtocol() = default;
-  virtual void run() = 0;
-
-protected:
-  [[nodiscard]] bool writeToSocket(const int fd,
-                                   const SSLString &message) noexcept;
-  [[nodiscard]] bool writeToSocketAES(const int fd,
-                                      const SSLString &message) noexcept;
-  [[nodiscard]] static bool writePrimitive(const int fd, void *data,
-                                           const uint32_t size) noexcept;
-  // virtual bool writeToSocket(std::string_view message, bool aes = true) = 0;
-  // virtual StringOpt readSocket(bool aes = true) = 0;
-  [[nodiscard]] static bool readPacket(const int fd, void *data,
-                                       uint32_t numBytes) noexcept;
-  [[nodiscard]] static StringOpt readSocket(const int fd) noexcept;
-  [[nodiscard]] StringOpt readSocketRSA(const int fd) noexcept;
-  [[nodiscard]] StringOpt readSocketAES(const int fd) noexcept;
-  // constexpr void clearBuffer() { memset(this->_buffer.data(), 0,
-  // BUFFER_SIZE); }
-
+  virtual ~FSProtocol() = default;
   template <ByteSpan... Args>
   static SSLString generatePacket(const FSCode code,
                                   const Args... arg) noexcept {
@@ -196,11 +66,80 @@ protected:
 
     return SSLString(packet);
   }
+  struct DetachedTask {
+    struct promise_type {
+      DetachedTask get_return_object() noexcept { return {}; }
+      std::suspend_never initial_suspend() noexcept { return {}; }
+      std::suspend_never final_suspend() noexcept { return {}; }
+      void return_void() noexcept {}
+      void unhandled_exception() noexcept {}
+    };
+  };
+  template <typename T> struct Task {
+    struct promise_type;
+    using handle_type = std::coroutine_handle<promise_type>;
 
-  // std::array<unsigned char, BUFFER_SIZE> _buffer;
-  // std::string _currentDir = "/";
+    struct promise_type {
+      T _value{};
+      std::coroutine_handle<> continuation = nullptr;
+
+      Task get_return_object() noexcept {
+        return Task(handle_type::from_promise(*this));
+      }
+      std::suspend_always initial_suspend() noexcept { return {}; }
+
+      struct Final {
+        bool await_ready() const noexcept { return false; }
+        std::coroutine_handle<> await_suspend(handle_type h) noexcept {
+          auto c = h.promise().continuation;
+          return c ? c : std::noop_coroutine();
+        }
+        void await_resume() const noexcept {}
+      };
+      Final final_suspend() noexcept { return {}; }
+
+      void return_value(T &&v) noexcept { _value = std::move(v); }
+      void unhandled_exception() noexcept {}
+    };
+
+    struct Awaiter {
+      handle_type h;
+      bool await_ready() const noexcept { return !h || h.done(); }
+      std::coroutine_handle<>
+      await_suspend(std::coroutine_handle<> caller) noexcept {
+        h.promise().continuation = caller;
+        return h;
+      }
+      T await_resume() { return std::move(h.promise()._value); }
+    };
+    Awaiter operator co_await() noexcept { return Awaiter{handle}; }
+
+    handle_type handle;
+    explicit Task(handle_type h) noexcept : handle(h) {}
+    Task(Task &&o) noexcept : handle(std::exchange(o.handle, nullptr)) {}
+    Task(const Task &) = delete;
+    ~Task() {
+      if (handle)
+        handle.destroy();
+    }
+  };
+
+protected:
+  [[nodiscard]] bool writeToSocket(const int fd,
+                                   const SSLString &message) noexcept;
+  [[nodiscard]] bool writeToSocketAES(const int fd, const uint32_t id,
+                                      const SSLString &data) noexcept;
+  [[nodiscard]] static bool writePrimitive(const int fd, void *data,
+                                           const uint32_t size) noexcept;
+  [[nodiscard]] static bool readPacket(const int fd, void *data,
+                                       uint32_t numBytes) noexcept;
+  [[nodiscard]] static StringOpt readSocket(const int fd) noexcept;
+  [[nodiscard]] StringOpt readSocketRSA(const int fd) noexcept;
+  [[nodiscard]] StringOpt readSocketAES(const int fd) noexcept;
+
   AESPtr _aes = nullptr;
   RSAPtr _private = nullptr;
   RSAPtr _public = nullptr;
-  // std::string _fragmentBuffer = "";
+
+  bool _error = false;
 };

@@ -11,8 +11,6 @@ public:
   FSClient &operator=(FSClient &&other) {
     std::swap(this->_serverAddr, other._serverAddr);
     std::swap(this->_fd, other._fd);
-    std::swap(this->_private, other._private);
-    std::swap(this->_public, other._public);
 
     return *this;
   };
@@ -21,7 +19,7 @@ public:
       close(this->_fd);
     this->_fd = -1;
   }
-  void run() noexcept override;
+  FSCommunicator::DetachedTask run() noexcept;
 
   std::expected<bool, std::string_view> static validateCommand(
       const SSLString &command) noexcept;
@@ -37,25 +35,12 @@ public:
     return IP;
   }
 
-private:
-  bool handleSendFile(const std::span<const unsigned char> dataView) noexcept;
-  class FSManagerSocket final : public FSClientI {
-  public:
-    FSManagerSocket(std::string &&file, std::string &&fsPath,
-                    const uint64_t nodeId);
-    ~FSManagerSocket() noexcept {
-      if (this->_fd != -1)
-        close(this->_fd);
-      this->_fd = -1;
-    }
-    void run() noexcept override;
+  FSCommunicator::Task<bool> processCommand(SSLString &&command) noexcept;
 
-  private:
-    const std::string _file, _fsPath;
-    const uint64_t _nodeId = 0;
-  };
-  ThreadPool _pool{maxThreads()};
-  bool processCommand(const SSLString &command) noexcept;
+private:
+  FSCommunicator::Task<bool>
+  handleSendFile(const std::span<const unsigned char> dataView) noexcept;
+  ThreadPool &_pool = ThreadPool::getPool();
   static void sendFile(std::string file, std::string fsPath,
                        const uint64_t nodeId) noexcept;
 };

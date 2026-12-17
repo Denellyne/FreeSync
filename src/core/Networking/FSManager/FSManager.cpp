@@ -45,38 +45,40 @@ FSManager::FSManager(const std::string_view ip, const int port,
     return;
   }
 }
-FSManager::Connection::processStatus FSManager::Connection::process() noexcept {
-  if (!this->_public) {
+FSManager::Connection::Task FSManager::Connection::process() noexcept {
+  {
     if (!this->handleValidation()) {
       std::println("Unable to validate user");
       const std::string command = FSCodeStr(QUIT);
       if (!FSManager::Connection::writePrimitive(
               this->_fd, (void *)command.c_str(), command.length())) {
         std::println("Unable to tell the client to close connection");
-        return ERR;
+        co_return ERR;
       }
       std::println("Validation step failed");
-      return ERR;
+      co_return ERR;
     } else {
       const std::string command = FSCodeStr(FSCode::OK);
       if (!FSManager::Connection::writePrimitive(
               this->_fd, (void *)command.c_str(), command.length())) {
         std::println("Unable to confirm validation to client");
-        return ERR;
+        co_return ERR;
       }
       std::println("Validation step success");
     }
-    return OK;
-  } else if (!this->_aes) {
+    co_yield OK;
+  }
+
+  {
     StringOpt opt = readSocketRSA(this->_fd);
     if (!opt.has_value()) {
       std::println("Unable to read AES key");
-      return ERR;
+      co_return ERR;
     }
     SSLString command = std::move(opt.value());
     if (command._length < AES_KEY_BYTES + COMMAND_LENGTH) {
       std::println("Command doesn't have the appropriate length");
-      return ERR;
+      co_return ERR;
     }
     const std::string_view codeView(
         reinterpret_cast<const char *>(command._data),
@@ -89,52 +91,55 @@ FSManager::Connection::processStatus FSManager::Connection::process() noexcept {
            command._length - COMMAND_LENGTH);
     if (const FSCode code = FSStrCode(codeView); code != AESK) {
       std::println("Command isn't AESK");
-      return ERR;
+      co_return ERR;
     }
     this->_aes = std::make_unique<AESKey>(command._data + COMMAND_LENGTH);
     std::println("Switched to AES");
-    return OK;
-  } else if (this->_originalPath.empty()) {
+    co_yield OK;
+  }
+  {
     if (StringOpt sslOpt = readSocketAES(this->_fd); !sslOpt.has_value()) {
       std::println("Unable to read what node is the client writing to");
-      return ERR;
+      co_return ERR;
     } else {
       this->_originalPath = sslOpt.value().toString();
-      return OK;
+      co_yield OK;
     }
-  } else if (this->_node == 0) {
+  }
+  {
     if (StringOpt sslOpt = readSocketAES(this->_fd); !sslOpt.has_value()) {
       std::println("Unable to read what node is the client writing to");
-      return ERR;
+      co_return ERR;
     } else {
       SSLString ssl = std::move(sslOpt.value());
       if (auto packetsOpt = ptrToNumber(ssl); !packetsOpt.has_value()) {
         std::println("Packet sent by client isn't a valid node id");
-        return ERR;
+        co_return ERR;
       } else {
         this->_node = packetsOpt.value();
-        return NODESET;
+        co_yield NODESET;
       }
     }
-  } else {
+  }
+  while (1) {
     if (StringOpt sslOpt = readSocketAES(this->_fd); !sslOpt.has_value()) {
       std::println("Unable to read from client");
-      return ERR;
+      co_return ERR;
     } else {
-      SSLString ssl = std::move(sslOpt.value());
+      const SSLString ssl = std::move(sslOpt.value());
       const std::span<const unsigned char> view{ssl._data, ssl._length};
       if (view.size() >= 3 &&
           FSStrCode(std::string_view((char *)view.data(), 3)) == FSCode::OK)
-        return FINISHED;
+        co_return FINISHED;
 
       if (view.size() >= 3 &&
           FSStrCode(std::string_view((char *)view.data(), 3)) == FSCode::DATA &&
           !this->_file.write(view.subspan(3))) {
         std::println("Unable to write to temporary file");
-        return ERR;
+        co_return ERR;
       }
 
-      return OK;
+      co_yield OK;
     }
   }
 }
@@ -394,7 +399,8 @@ void FSManager::run(const std::atomic_bool &running) noexcept {
     for (auto it = clientList.begin(); it != clientList.end();) {
       sd = (*it)->getFd();
       if (FD_ISSET(sd, &readfds) || FD_ISSET(sd, &writefds)) {
-        const Connection::processStatus retVal = (*it)->process();
+        std::println("x");
+        const Connection::processStatus retVal = (*it)->_task();
         switch (retVal) {
         case Connection::OK:
           ++it;
@@ -409,6 +415,7 @@ void FSManager::run(const std::atomic_bool &running) noexcept {
             ++it;
           break;
         case Connection::FINISHED:
+          std::println("a");
           if (auto nodeOpt = this->_list.getNode((*it)->getNode());
               !nodeOpt.has_value()) {
             std::println("Can't find node associated with client");
@@ -425,6 +432,7 @@ void FSManager::run(const std::atomic_bool &running) noexcept {
                 removeTimeoutConnections();
             }
           }
+          std::println("b");
           it = clientList.erase(it);
 
           break;

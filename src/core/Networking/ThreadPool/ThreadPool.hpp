@@ -1,9 +1,9 @@
 #pragma once
+#include "../../FSQueue/FSQueue.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
-#include <queue>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -20,6 +20,10 @@ public:
   ThreadPool(const ThreadPool &) = delete;
   ThreadPool &operator=(const ThreadPool &) = delete;
 
+  constexpr static inline ThreadPool &getPool() noexcept {
+    static ThreadPool pool(maxThreads());
+    return pool;
+  }
   explicit ThreadPool(const size_t threadCount) noexcept {
     // std::println("Starting ThreadPool with {} threads", threadCount);
     this->_workers.reserve(threadCount);
@@ -31,16 +35,15 @@ public:
             std::unique_lock<std::mutex> lock(this->_mutex);
 
             this->_cv.wait(lock, [this] {
-              return !this->_tasks.empty() || this->_terminate;
+              return !this->_tasks.emptyUnsafe() || this->_terminate;
             });
 
-            if (this->_terminate && this->_tasks.empty()) {
+            if (this->_terminate && this->_tasks.emptyUnsafe()) {
               // std::println("Thread {} is shutting down", i);
               return;
             }
 
-            task = std::move(this->_tasks.front());
-            this->_tasks.pop();
+            task = this->_tasks.popUnsafe();
           }
 
           // try {
@@ -62,7 +65,7 @@ public:
   void enqueue(Job &&task) noexcept {
     {
       std::unique_lock<std::mutex> lock(this->_mutex);
-      this->_tasks.emplace(std::move(task));
+      this->_tasks.enqueueUnsafe(std::move(task));
     }
     this->_cv.notify_one();
   }
@@ -77,7 +80,7 @@ public:
   }
 
 private:
-  std::queue<Job> _tasks;
+  FSQueue<Job> _tasks;
   std::vector<std::thread> _workers;
   std::condition_variable _cv;
   std::mutex _mutex;

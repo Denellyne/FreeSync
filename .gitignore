@@ -11,5 +11,6 @@ compile_commands.json
 build/
 CMakeFiles/
 CMakeCache.txt
+*.ignore
 cmake_install.cmake
 Makefile

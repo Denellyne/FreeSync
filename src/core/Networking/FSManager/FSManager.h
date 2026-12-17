@@ -3,6 +3,7 @@
 #include "../FSProtocol.h"
 #include "../FSServer/FSConnection.hpp"
 #include <atomic>
+#include <coroutine>
 #include <netinet/in.h>
 #include <print>
 #include <string_view>
@@ -95,7 +96,6 @@ private:
       NODESET,
       FINISHED,
     };
-    processStatus process() noexcept;
     bool confirmFile() noexcept;
     void run() noexcept override {}
     [[nodiscard]] constexpr int getFd() const noexcept { return this->_fd; }
@@ -120,10 +120,46 @@ private:
     [[nodiscard]] std::string_view getHash() const noexcept {
       return this->_hash;
     }
+    struct Task {
+      struct promise_type;
+      using handle_type = std::coroutine_handle<promise_type>;
+      struct promise_type {
+        processStatus _status;
+        Task get_return_object() noexcept {
+          return Task(handle_type::from_promise(*this));
+        }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
 
+        template <std::convertible_to<processStatus> From>
+        std::suspend_always yield_value(From &&from) {
+          this->_status = std::forward<From>(from);
+          return {};
+        }
+        template <std::convertible_to<processStatus> From>
+        void return_value(From &&from) noexcept {
+          this->_status = std::forward<From>(from);
+        }
+      };
+
+      processStatus operator()() noexcept {
+        this->_handle();
+        return std::move(this->_handle.promise()._status);
+      }
+      handle_type _handle;
+      Task(handle_type h) noexcept : _handle(h) {}
+      ~Task() noexcept {
+        if (this->_handle)
+          this->_handle.destroy();
+      }
+    };
+    Task _task = process();
     DiskFile _file;
     std::string _hash, _originalPath;
     uint64_t _node = 0;
+
+  private:
+    Task process() noexcept;
   };
   FSLList<Request> _list;
   struct sockaddr_in _serverAddr;
