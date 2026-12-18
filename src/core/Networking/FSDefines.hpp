@@ -4,7 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
-class SSLString;
+struct SSLString;
 
 using StringOpt = std::optional<SSLString>;
 #define PORT 20230
@@ -24,7 +24,7 @@ enum FSCode : uint16_t {
   OK = 200,   // Generic OK Command may contain message
   LIST = 201, // Start of list of current directory
   AESK = 202, // Gives the AES-256 key to the other User
-  INV = 203,  // Invalidates the aes encryption
+  // INV = 203,  // Invalidates the aes encryption
   DATA = 204, // The packet is a data packet and not a command
   ITER = 205, // Start of list of current directory
   AUTH = 300, // Asks for Public Key of Client
@@ -89,8 +89,8 @@ constexpr FSCode FSStrCode(const std::string_view command) noexcept {
     return LIST;
   if (code == "202")
     return AESK;
-  if (code == "203")
-    return INV;
+  // if (code == "203")
+  //   return INV;
   if (code == "204")
     return DATA;
   if (code == "205")

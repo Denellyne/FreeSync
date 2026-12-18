@@ -21,7 +21,7 @@ public:
   }
   FSCommunicator::DetachedTask run() noexcept;
 
-  std::expected<bool, std::string_view> static validateCommand(
+  std::expected<bool, std::string> static validateCommand(
       const SSLString &command) noexcept;
 
   static const std::string &getIp(const std::string_view ip = "") noexcept {
@@ -41,6 +41,6 @@ private:
   FSCommunicator::Task<bool>
   handleSendFile(const std::span<const unsigned char> dataView) noexcept;
   ThreadPool &_pool = ThreadPool::getPool();
-  static void sendFile(std::string file, std::string fsPath,
-                       const uint64_t nodeId) noexcept;
+  FSCommunicator::DetachedTask sendFile(std::string file,
+                                        const uint32_t id) noexcept;
 };

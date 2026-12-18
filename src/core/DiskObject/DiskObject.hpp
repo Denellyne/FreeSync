@@ -1,25 +1,20 @@
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 #include <fcntl.h>
 #include <span>
 #include <string>
 #include <sys/mman.h>
 static inline char const *getHome() noexcept {
-  static bool initialized = false;
-  static char const *home;
-  if (!initialized) {
-    home = getenv("HOME");
-    if (home == nullptr) [[unlikely]]
-      home = "/root";
-
-    initialized = true;
-  }
+  static char const *const home = []() noexcept -> char const * {
+    char const *env = std::getenv("HOME");
+    return (env != nullptr) ? env : "/root";
+  }();
   return home;
 }
 
 static inline std::string getCanonicalPath(std::string_view path) noexcept {
-  static char const *home = getHome();
-  std::string str(home);
+  std::string str{getHome()};
   str.append(path);
   return str;
 }

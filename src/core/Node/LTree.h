@@ -68,6 +68,8 @@ public:
   [[nodiscard]] std::expected<std::string, std::string_view>
   removeFile(const std::filesystem::path &filePath) noexcept;
 
+  bool exists(const std::filesystem::path &filePath) const noexcept;
+
   std::expected<std::vector<unsigned char>, std::string_view>
   getChild(const std::filesystem::path &filePath) const noexcept;
 

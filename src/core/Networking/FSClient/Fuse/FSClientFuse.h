@@ -10,8 +10,6 @@ public:
   FSClientFuse &operator=(FSClientFuse &&other) {
     std::swap(this->_serverAddr, other._serverAddr);
     std::swap(this->_fd, other._fd);
-    std::swap(this->_private, other._private);
-    std::swap(this->_public, other._public);
 
     return *this;
   };
@@ -20,7 +18,6 @@ public:
       close(this->_fd);
     this->_fd = -1;
   }
-  void run() noexcept override {};
   std::optional<SSLString> readPacket() noexcept {
     return this->readSocketAES(this->_fd);
   }

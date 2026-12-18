@@ -18,6 +18,12 @@ public:
   }
   [[nodiscard]] bool init(const int fd) noexcept override;
 
+  void erase(const uint32_t id) noexcept override {
+    std::unique_lock lock(this->_mutex);
+    auto it = this->_pending.find(id);
+    if (it != this->_pending.end())
+      this->_pending.erase(it);
+  };
   struct AwaitableWrite final {
 
     AwaitableWrite(const uint32_t id, const int fd, SSLString &&str) noexcept
@@ -36,21 +42,29 @@ public:
   };
   struct AwaitableRead final {
 
-    constexpr AwaitableRead(std::shared_ptr<StringOpt> val, uint32_t &id,
-                            const int fd) noexcept
-        : _value(std::move(val)), _id(id), _fd(fd) {}
+    constexpr AwaitableRead(uint32_t &id, const int fd) noexcept
+        : _id(id), _fd(fd) {}
 
-    std::shared_ptr<StringOpt> _value =
-        std::make_shared<StringOpt>(std::nullopt);
     uint32_t &_id;
     int _fd;
-    constexpr bool await_ready() const noexcept { return false; }
+    constexpr bool await_ready() const noexcept {
+      std::unique_lock lock(FSCommunicator::_mutex);
+      const auto it = FSCommunicator::_pending.find(this->_id);
+      if (_id == 0 || it == FSCommunicator::_pending.end())
+        return false;
+      if (!it->second._queue.empty()) {
+        FSCommunicator::_pendingReads.fetch_add(1, std::memory_order_seq_cst);
+        return true;
+      }
+      return false;
+    }
     constexpr StringOpt await_resume() noexcept {
-      return std::move(*this->_value);
+      std::unique_lock lock(FSCommunicator::_mutex);
+      return FSCommunicator::_pending.find(this->_id)->second._queue.pop();
     }
     void await_suspend(std::coroutine_handle<> handle) noexcept {
-      FSCommunicator::getCommunicator().addPending(this->_fd, this->_id, handle,
-                                                   this->_value);
+      FSCommunicator::getCommunicator().addPending(this->_fd, this->_id,
+                                                   handle);
     }
   };
 
@@ -62,19 +76,19 @@ public:
                              SSLString &&command) noexcept;
 
 protected:
-  std::atomic_uint32_t _pendingReads = 0;
-  FSQueue<Event<StringOpt>> _readQueue;
-  FSQueue<Event<bool>> _writeQueue;
-  std::unordered_map<uint32_t, Event<StringOpt>> _pending;
-  std::mutex _mutex;
+  inline static std::atomic_uint32_t _pendingReads = 0;
+  inline static std::mutex _mutex;
+  inline static FSQueue<Event<StringOpt>> _readQueue;
+  inline static FSQueue<Event<bool>> _writeQueue;
+  inline static std::unordered_map<uint32_t, Event<StringOpt>> _pending;
   [[nodiscard]] bool validationStep(const int fd) noexcept override;
   [[nodiscard]] bool switchAES(const int fd) noexcept;
 
   void readSocketCoro(const int fd) noexcept override;
   void writeSocketCoro(const int fd) noexcept override;
 
-  void addPending(const int fd, uint32_t &id, std::coroutine_handle<> handle,
-                  std::shared_ptr<StringOpt> &out) noexcept override;
+  void addPending(const int fd, uint32_t &id,
+                  std::coroutine_handle<> handle) noexcept override;
   void addPendingWrite(const int fd, uint32_t &id,
                        std::coroutine_handle<> handle, bool &res,
                        SSLString &&out) noexcept override;

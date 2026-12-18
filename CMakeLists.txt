@@ -42,9 +42,9 @@ add_compile_options(
   -Wall
   -Wextra
   -Wpedantic
-  -Wshadow
+  # -Wshadow
   -Wnrvo
-  -Wconversion
+  # -Wconversion
   -Wnon-virtual-dtor
   -fno-exceptions
   -fno-plt
@@ -59,10 +59,10 @@ add_compile_options(
 
 add_compile_options(
   "$<$<CONFIG:Release>:-O2;-march=native;-ftree-vectorize>"
-  "$<$<CONFIG:Debug>:-Og;-g3;-fno-omit-frame-pointer;-fno-optimize-sibling-calls;-fsanitize=address,undefined,leak>"
+  "$<$<CONFIG:Debug>:-O1;-g3;-fno-omit-frame-pointer;-fno-optimize-sibling-calls;-fsanitize=address,undefined,local-bounds,nullability;>"
 )
 add_link_options(
-  "$<$<CONFIG:Debug>:-fno-omit-frame-pointer;-fsanitize=address,undefined,leak>"
+  "$<$<CONFIG:Debug>:-fno-omit-frame-pointer;-fsanitize=address,undefined,local-bounds,nullability;>"
   -Wl,--gc-sections
 )
 

@@ -159,7 +159,7 @@ bool FSProtocol::readPacket(const int fd, void *data,
     if (valRead > 0) [[likely]]
       bytesRead += valRead;
     else if (valRead == 0) {
-      std::println("Connection silently failed");
+      perror("Connection closed by peer");
       return false;
     } else {
       if (errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR)
@@ -174,8 +174,10 @@ StringOpt FSProtocol::readSocket(const int fd) noexcept {
   assert(fd >= 0);
   alignas(ALIGNMENT) std::array<unsigned char, LENGTH_SIZE> packetSize{'0'};
 
-  if (!readPacket(fd, packetSize.data(), LENGTH_SIZE)) [[unlikely]]
+  if (!readPacket(fd, packetSize.data(), LENGTH_SIZE)) [[unlikely]] {
+    std::println("Unable to read packet length");
     return std::nullopt;
+  }
   if (const auto sizeOpt = toNumber(packetSize); !sizeOpt.has_value())
       [[unlikely]]
     return std::nullopt;

@@ -244,38 +244,51 @@ Leaf::getFinalDecompressFile() noexcept {
   std::expected<DiskFile, std::string_view> result;
   DiskView file(this->_objPath.string());
   std::span<unsigned char> data = file.toSpan();
-  if (!file)
-    return std::unexpected("Invalid file");
+  if (!file) {
+    result = std::unexpected("Invalid file");
+    return result;
+  }
 
   size_t length = data.size();
-  if (length < 6)
-    return std::unexpected("Invalid file contents");
+  if (length < 6) {
+    result = std::unexpected("Invalid file contents");
+    return result;
+  }
   std::array<char, 5> type{'\0'};
   memcpy(type.data(), data.data(), 4);
   if (strcmp(type.data(), "blob") == 0) {
     std::span<unsigned char> res = Leaf::readBlobData(data.subspan(5));
     DiskFile decompressedRes = decompressData(res);
-    if (!decompressedRes)
-      return std::unexpected("Unable to decompress blob");
+    if (!decompressedRes) {
+      result = std::unexpected("Unable to decompress blob");
+      return result;
+    }
     result.emplace(std::move(decompressedRes));
     return result;
   }
-  if (length - 5 < 64)
-    return std::unexpected(
+  if (length - 5 < 64) {
+    result = std::unexpected(
         "Invalid file contents, couldn't read leaf parent hash");
+    return result;
+  }
 
   Leaf parent = this->getParentLeaf(data.subspan(5));
-  if (auto dataOpt = parent.getFinalDecompressFile(); !dataOpt.has_value())
-    return std::unexpected(dataOpt.error());
-  else {
+  if (auto dataOpt = parent.getFinalDecompressFile(); !dataOpt.has_value()) {
+    result = std::unexpected(dataOpt.error());
+    return result;
+  } else {
     std::span<unsigned char> res = Leaf::readBlobData(data.subspan(5 + 64));
     DiskFile decompressedRes = decompressData(res);
-    if (!decompressedRes)
-      return std::unexpected("Unable to decompress diff blob");
+    if (!decompressedRes) {
+      result = std::unexpected("Unable to decompress diff blob");
+      return result;
+    }
     DiskFile final = applyDiffsUncompressedFile(std::move(dataOpt.value()),
                                                 std::move(decompressedRes));
-    if (!final)
-      return std::unexpected("Unable to apply diffs");
+    if (!final) {
+      result = std::unexpected("Unable to apply diffs");
+      return result;
+    }
     result.emplace(std::move(final));
     return result;
   }

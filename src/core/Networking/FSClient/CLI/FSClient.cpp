@@ -1,4 +1,7 @@
 #include "FSClient.h"
+#include "../../../Compressor/Compressor.h"
+#include "../../../DiskObject/DiskView.hpp"
+#include "../../../Node/Node.h"
 #include <arpa/inet.h>
 #include <cassert>
 #include <fcntl.h>
@@ -39,7 +42,7 @@ FSClient::FSClient(const std::string_view ip) noexcept {
 //   }
 // }
 
-std::expected<bool, std::string_view>
+std::expected<bool, std::string>
 FSClient::validateCommand(const SSLString &command) noexcept {
   if (command._length < 3 || (command._length > 3 && command[3] != ' '))
     return std::unexpected("String is too small to be a valid command");
@@ -58,7 +61,7 @@ FSClient::validateCommand(const SSLString &command) noexcept {
   case ERR:
   case OK:
   case AESK:
-  case INV:
+  // case INV:
   case AUTH:
   case AES:
     // case PUBK:
@@ -133,6 +136,7 @@ FSCommunicator::Task<bool> FSClient::handleSendFile(
       std::ranges::to<std::vector<std::string>>() | std::views::adjacent<2> |
       std::views::stride(2);
   std::string raw;
+  std::vector<uint32_t> ids;
   for (const auto &[file, fsPath] : split) {
     char isExecutable = '0';
     if (const fs::perms permissions = fs::status(file).permissions();
@@ -142,11 +146,13 @@ FSCommunicator::Task<bool> FSClient::handleSendFile(
       isExecutable = '1';
 
     raw += ' ';
-    raw += file;
-    raw += ' ';
     raw += fsPath;
     raw += ' ';
     raw += isExecutable;
+    raw += ' ';
+    const uint32_t reqId = this->_ids.fetch_add(1);
+    ids.emplace_back(reqId);
+    raw += std::to_string(reqId);
   }
 
   if (StringOpt msgOpt =
@@ -159,31 +165,96 @@ FSCommunicator::Task<bool> FSClient::handleSendFile(
     if (const FSCode answer =
             FSStrCode(std::string_view((char *)msg._data, COMMAND_LENGTH));
         answer != OK) {
-      const std::string msg = msgOpt->toString();
-      std::println("{}",
-                   std::string(msg.cbegin() + COMMAND_LENGTH + 1, msg.cend()));
-      co_return false;
-    } else {
-      if (msg._length != COMMAND_LENGTH + 1 + PTR_SIZE) {
-        std::println("Message isn't the node id");
-        co_return false;
-      }
-      if (const auto idOpt = ptrToNumber(std::span<const unsigned char>(
-              msg._data + COMMAND_LENGTH + 1, PTR_SIZE));
-          !idOpt.has_value()) {
-        std::println("Unable to get node id");
-        co_return false;
-      } else {
-        const uint64_t nodeId = idOpt.value();
-        for (const auto &[file, fsPath] : split) {
-          this->_pool.enqueue([nodeId, file, fsPath] {
-            // sendFile(file, fsPath, nodeId);
-          }); // add a way to see if it sent or not
-        }
-      }
+      const std::string msgStr = msg.toString();
+      std::println("{}", std::string(msgStr.cbegin() + COMMAND_LENGTH + 1,
+                                     msgStr.cend()));
+      co_return true;
+    }
+    size_t idx = 0;
+    for (const auto &[file, fsPath] : split) {
+      const uint32_t reqId = ids[idx];
+      idx++;
+      this->_pool.enqueue([this, file, reqId] {
+        this->sendFile(std::move(file), reqId);
+      }); // add a way to see if it sent or not
     }
   }
+
   co_return true;
+}
+
+FSCommunicator::DetachedTask FSClient::sendFile(std::string file,
+                                                const uint32_t id) noexcept {
+
+  std::println("Sending {}", file);
+  DiskView view(file);
+  if (!view) {
+    co_await FSCommunicator::getCommunicator().writeSocket(
+        this->_fd, id, SSLString(FSCodeStr(ERR)));
+    std::println("Unable to create a view for file {}", file);
+    co_return;
+  }
+  std::span<unsigned char> data = view.toSpan();
+  const std::string hash = Node::hash(data);
+
+  Compressor c(data);
+
+  while (!c._finished) {
+    const std::string dataHeader = FSCodeStr(DATA);
+    std::vector<unsigned char> buf;
+    if (!c.compressData(buf)) {
+      std::println("Unable to compress chunk");
+      co_await FSCommunicator::getCommunicator().writeSocket(
+          this->_fd, id, SSLString(FSCodeStr(ERR)));
+      co_return;
+    }
+    buf.insert(buf.begin(), dataHeader.begin(), dataHeader.end());
+
+    if (!co_await FSCommunicator::getCommunicator().writeSocket(
+            this->_fd, id, SSLString(buf))) {
+
+      co_await FSCommunicator::getCommunicator().writeSocket(
+          this->_fd, id, SSLString(FSCodeStr(ERR)));
+      std::println("Failed to send a packet to the server");
+      co_return;
+    }
+  }
+
+  if (!co_await FSCommunicator::getCommunicator().writeSocket(
+          this->_fd, id, SSLString(FSCodeStr(OK)))) {
+
+    co_await FSCommunicator::getCommunicator().writeSocket(
+        this->_fd, id, SSLString(FSCodeStr(ERR)));
+    std::println("Failed to send a packet to the server");
+    co_return;
+  }
+  std::println("Finished sending file");
+
+  if (!co_await FSCommunicator::getCommunicator().writeSocket(
+          this->_fd, id, SSLString(FSCodeStr(OK) + ' ' + hash))) {
+    co_await FSCommunicator::getCommunicator().writeSocket(
+        this->_fd, id, SSLString(FSCodeStr(ERR)));
+    std::println("Unable to send hash to server");
+    co_return;
+  }
+
+  uint32_t _id = id;
+  if (StringOpt msgOpt =
+          co_await FSCommunicator::getCommunicator().readSocket(this->_fd, _id);
+      !msgOpt.has_value()) {
+    std::println("Unable to get the server answer, closing connection");
+    co_return;
+  } else {
+    const SSLString msg = std::move(msgOpt.value());
+    if (const FSCode answer =
+            FSStrCode(std::string_view((char *)msg._data, msg._length));
+        answer != OK) {
+      std::println("Hash was different");
+      co_return;
+    }
+
+    std::println("Sent the file successfully");
+  }
 }
 
 FSCommunicator::Task<bool>
@@ -338,7 +409,7 @@ FSCommunicator::DetachedTask process(std::atomic_bool &shouldRun,
                                      FSClient *client) noexcept {
   if (shouldRun.load(std::memory_order_seq_cst) == false)
     co_return;
-  SSLString command(str);
+  SSLString command(std::move(str));
   if (auto valOpt = FSClient::validateCommand(command);
       command._length < 3 || !valOpt.has_value()) {
     std::println("{}", valOpt.error_or("Command was too short"));
@@ -358,6 +429,8 @@ FSCommunicator::DetachedTask FSClient::run() noexcept {
     std::string str;
     if (!std::getline(std::cin, str))
       break;
+    if (str.empty())
+      continue;
 
     ThreadPool::getPool().enqueue(
         [&shouldRun, msg = std::move(str), this]() mutable {

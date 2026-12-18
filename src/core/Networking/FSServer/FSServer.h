@@ -1,5 +1,5 @@
 #pragma once
-#include "../FSProtocol.h"
+#include "../../FSLList/FSLList.hpp"
 #include "../ThreadPool/ThreadPool.hpp"
 #include "FSCommunicator/FSCommunicator.h"
 #include <atomic>
@@ -25,18 +25,48 @@ public:
 
   operator bool() const noexcept { return !this->_error; }
 
+  struct Callbacks {
+    inline static std::function<uint64_t(std::vector<Request> &&)> addNode;
+    inline static std::function<void(const uint64_t)> removeNode;
+    inline static std::function<std::optional<LListPtr<Request>>(
+        const uint64_t)>
+        getNode;
+    inline static std::function<void()> processTransactions;
+  };
+
 private:
+  [[nodiscard]] uint64_t addNewNode(std::vector<Request> &&requests) noexcept {
+    return this->_list.addNode(std::move(requests));
+  }
+
+  void removeNode(const uint64_t nodeId) noexcept {
+    this->_list.removeNode(nodeId);
+    processTransactions();
+  }
+
+  std::optional<std::string> static commitAddTransaction(
+      const LListPtr<Request> &node) noexcept;
+
+  std::optional<std::string> static commitDeleteTransaction(
+      const LListPtr<Request> &node) noexcept;
+
+  void processTransactions() noexcept;
   class Connection {
   public:
     Connection() = delete;
     Connection(const int fd) noexcept;
     ~Connection() noexcept {
+      this->_error.store(true);
       // if (this->_requestId > 0)
       // const bool _ = this->_manager.removeDeadConnection(this->_requestId);
       std::println("Closing connection of sock:{}", this->_fd);
       close(this->_fd);
     }
     void setBusy(const bool val = true) noexcept { this->_busy.store(val); }
+    constexpr void setError(const bool val) noexcept {
+      if (val) [[unlikely]]
+        this->_error.store(true);
+    }
     void shutdown() noexcept { this->_error.store(true); }
     [[nodiscard]] bool isBusy() const noexcept { return this->_busy.load(); }
     static FSCommunicator::DetachedTask
@@ -45,11 +75,20 @@ private:
     [[nodiscard]] constexpr operator bool() const noexcept {
       return !this->_error.load();
     }
+
     [[nodiscard]] constexpr bool error() const noexcept {
       return this->_error.load();
     }
 
   private:
+    FSCommunicator::DetachedTask receiveFile(const uint64_t nodeId,
+                                             const uint32_t id) noexcept;
+    FSCommunicator::Task<std::optional<std::string>>
+    finalizeDownload(const LListPtr<Request> &node, DiskFile &&file,
+                     const uint32_t id) noexcept;
+    FSCommunicator::Task<bool> confirmFile(Request &req,
+                                           const uint32_t id) noexcept;
+
     [[nodiscard]] static std::string
     prettyFileSize(const size_t size) noexcept {
       int o{};
@@ -59,8 +98,9 @@ private:
       return std::to_string(std::ceil(mantissa * 10.) / 10.) + "BKMGTPE"[o];
     }
 
-    FSCommunicator::Task<bool> interpretCommand(const SSLString &command,
-                                                const uint32_t id) noexcept;
+    static FSCommunicator::DetachedTask
+    interpretCommand(std::shared_ptr<Connection> self, SSLString &&command,
+                     const uint32_t id) noexcept;
     bool changeTimeout() {
       struct timeval timeout;
       timeout.tv_sec = 60 * 3;
@@ -104,9 +144,9 @@ private:
     int _fd = -1;
     std::atomic_bool _error = false;
     std::atomic_bool _busy = false;
-    uint64_t _requestId = 0;
   };
   ThreadPool &_pool = ThreadPool::getPool();
+  FSLList<Request> _list;
   std::atomic_bool &_running;
   int _serverFD = -1;
   struct sockaddr_in _sockAddr;

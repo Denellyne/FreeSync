@@ -122,27 +122,30 @@ AESCtxPtr AESKey::loadDecryptCtx(AESIV &iv) noexcept {
   AESCtxPtr ctx = AESCtxPtr(EVP_CIPHER_CTX_new());
   if (!ctx) {
     std::cerr << "Unable to allocate AES decrypt context";
-    return nullptr;
+    return ctx;
   }
 
   if (EVP_DecryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr,
                          nullptr) == 0) {
     std::cerr << "Unable to initialize context\n";
     ERR_print_errors_fp(stderr);
-    return nullptr;
+    ctx = nullptr;
+    return ctx;
   }
   if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, IV_SIZE,
                           nullptr) == 0) {
     std::cerr << "Unable to initialize context\n";
     ERR_print_errors_fp(stderr);
-    return nullptr;
+    ctx = nullptr;
+    return ctx;
   }
 
   if (EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, this->_key.data(),
                          iv.data()) == 0) {
     std::cerr << "Unable to initialize context\n";
     ERR_print_errors_fp(stderr);
-    return nullptr;
+    ctx = nullptr;
+    return ctx;
   }
   return ctx;
 }
@@ -151,27 +154,31 @@ AESCtxPtr AESKey::loadEncryptCtx(AESIV &iv) noexcept {
   AESCtxPtr ctx = AESCtxPtr(EVP_CIPHER_CTX_new());
   if (!ctx) {
     std::cerr << "Unable to allocate AES encrypt context";
-    return nullptr;
+    return ctx;
   }
 
   if (EVP_EncryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr,
                          nullptr) == 0) {
     std::cerr << "Unable to initialize context\n";
     ERR_print_errors_fp(stderr);
-    return nullptr;
+
+    ctx = nullptr;
+    return ctx;
   }
   if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, IV_SIZE,
                           nullptr) == 0) {
     std::cerr << "Unable to initialize context\n";
     ERR_print_errors_fp(stderr);
-    return nullptr;
+    ctx = nullptr;
+    return ctx;
   }
 
   if (EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, this->_key.data(),
                          iv.data()) == 0) {
     std::cerr << "Unable to initialize context\n";
     ERR_print_errors_fp(stderr);
-    return nullptr;
+    ctx = nullptr;
+    return ctx;
   }
   return ctx;
 }
@@ -210,27 +217,28 @@ KeyPtr RSAKey::loadPrivateKey(const std::string_view path) noexcept {
 KeyPtr RSAKey::loadPublicKey(const std::span<unsigned char> key) noexcept {
   BIO *bp(BIO_new_mem_buf(reinterpret_cast<void *>(key.data()),
                           static_cast<int>(key.size())));
+  KeyPtr keyPtr = nullptr;
   if (bp == nullptr) {
     std::cerr << "Unable to load public key from buffer\n";
     ERR_print_errors_fp(stderr);
-    return nullptr;
+    return keyPtr;
   }
 
-  KeyPtr keyPtr = KeyPtr(PEM_read_bio_PUBKEY(bp, nullptr, nullptr, nullptr));
+  keyPtr = KeyPtr(PEM_read_bio_PUBKEY(bp, nullptr, nullptr, nullptr));
   BIO_free(bp);
   return keyPtr;
 }
 KeyPtr RSAKey::loadPrivateKey(const std::span<unsigned char> key) noexcept {
   BIO *bp(BIO_new_mem_buf(reinterpret_cast<void *>(key.data()),
                           static_cast<int>(key.size())));
+  KeyPtr keyPtr = nullptr;
   if (bp == nullptr) {
     std::cerr << "Unable to load private key from buffer\n";
     ERR_print_errors_fp(stderr);
-    return nullptr;
+    return keyPtr;
   }
 
-  KeyPtr keyPtr =
-      KeyPtr(PEM_read_bio_PrivateKey(bp, nullptr, nullptr, nullptr));
+  keyPtr = KeyPtr(PEM_read_bio_PrivateKey(bp, nullptr, nullptr, nullptr));
   BIO_free(bp);
   return keyPtr;
 }

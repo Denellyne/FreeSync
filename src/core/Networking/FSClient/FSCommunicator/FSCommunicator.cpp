@@ -110,8 +110,7 @@ FSCommunicator::writeSocket(const int fd, const uint32_t id,
 }
 FSCommunicator::AwaitableRead
 FSCommunicator::readSocket(const int fd, uint32_t &id) noexcept {
-  return FSCommunicator::AwaitableRead(
-      std::make_shared<StringOpt>(std::nullopt), id, fd);
+  return FSCommunicator::AwaitableRead(id, fd);
 }
 void FSCommunicator::writeSocketCoro(const int fd) noexcept {
   static std::mutex mutex{};
@@ -120,8 +119,8 @@ void FSCommunicator::writeSocketCoro(const int fd) noexcept {
       lock.try_lock()) {
     while (!this->_writeQueue.empty()) {
       Event<bool> event = this->_writeQueue.pop();
-      event.result = FSProtocol::writeToSocketAES(fd, event.id, event.msg);
-      std::coroutine_handle<> handle = event.handle;
+      event._result = FSProtocol::writeToSocketAES(fd, event._id, event._msg);
+      std::coroutine_handle<> handle = event._handle;
       ThreadPool::getPool().enqueue([handle]() { handle.resume(); });
     }
   }
@@ -131,60 +130,68 @@ void FSCommunicator::readSocketCoro(const int fd) noexcept {
   static std::mutex mutex{};
 
   auto failureCleanup = [this]() {
-    std::unique_lock readLock(this->_mutex);
+    std::vector<std::coroutine_handle<>> handles;
 
-    this->_pendingReads.store(0, std::memory_order_seq_cst);
-    for (auto it = this->_pending.begin(); it != this->_pending.end();) {
-      it->second.handle.resume();
-      it = this->_pending.erase(it);
+    {
+      std::unique_lock readLock(this->_mutex);
+      this->_pendingReads.store(0, std::memory_order_seq_cst);
+      for (auto it = this->_pending.begin(); it != this->_pending.end();) {
+        if (it->second._handle)
+          handles.emplace_back(it->second._handle);
+
+        it = this->_pending.erase(it);
+      }
+      while (!this->_readQueue.empty()) {
+        Event ev = this->_readQueue.pop();
+        handles.emplace_back(ev._handle);
+      }
     }
-    while (!this->_readQueue.empty()) {
-      Event ev = this->_readQueue.pop();
-      ev.handle.resume();
-    }
+    for (const auto &handle : handles)
+      handle.resume();
   };
 
   if (std::unique_lock<std::mutex> lock(mutex, std::defer_lock);
       lock.try_lock()) {
     while (this->_pendingReads.load(std::memory_order_seq_cst) > 0) {
-      this->_pendingReads.fetch_sub(1, std::memory_order_seq_cst);
       alignas(32) std::array<unsigned char, LENGTH_SIZE> idArr;
       if (!FSProtocol::readPacket(fd, idArr.data(), LENGTH_SIZE)) {
+        lock.unlock();
         failureCleanup();
         std::println("Error reading socket\n");
         return;
       }
-      if (auto idOpt = toNumber(idArr); !idOpt.has_value()) {
+      if (auto idOpt = toNumber(idArr); !idOpt.has_value()) [[unlikely]] {
+        lock.unlock();
         failureCleanup();
         std::println("Error getting id\n");
         return;
       } else {
         StringOpt opt = FSProtocol::readSocketAES(fd);
+        if (!opt.has_value()) {
+          lock.unlock();
+          failureCleanup();
+          std::println("Error reading packet\n");
+          return;
+        }
+        this->_pendingReads.fetch_sub(1, std::memory_order_seq_cst);
         const uint32_t id = idOpt.value();
         std::unique_lock readLock(this->_mutex);
         if (auto it = this->_pending.find(id); it != this->_pending.end()) {
-          it->second.msg->swap(opt);
+          it->second._queue.enqueue(std::move(opt));
+          std::coroutine_handle<> handle = it->second._handle;
+          it->second._handle = nullptr;
+          if (handle)
+            ThreadPool::getPool().enqueue([handle]() { handle.resume(); });
           readLock.unlock();
-          ThreadPool::getPool().enqueue([this, it]() {
-            std::coroutine_handle<> handle;
-            {
-              std::unique_lock readLock(this->_mutex);
-              handle = it->second.handle;
-              this->_pending.erase(it);
-            }
-            handle.resume();
-          });
         } else {
-          readLock.unlock();
-          if (this->_readQueue.empty()) {
-            std::println("Error: No one to receive message");
-            abort();
-          }
           Event<StringOpt> event = this->_readQueue.pop();
-          event.id = id;
-          event.msg->swap(opt);
-          std::coroutine_handle<> handle = event.handle;
+          event._id = id;
+          event._queue.enqueue(std::move(opt));
+          std::coroutine_handle<> handle = event._handle;
+          event._handle = nullptr;
+          this->_pending.emplace(id, std::move(event));
           ThreadPool::getPool().enqueue([handle]() { handle.resume(); });
+          readLock.unlock();
         }
       }
     }
@@ -196,24 +203,24 @@ void FSCommunicator::addPendingWrite(const int fd, uint32_t &id,
                                      SSLString &&out) noexcept {
 
   this->_writeQueue.enqueue(Event<bool>(handle, res, id, std::move(out)));
-
   ThreadPool::getPool().enqueue([this, fd]() { this->writeSocketCoro(fd); });
 }
 void FSCommunicator::addPending(const int fd, uint32_t &id,
-                                const std::coroutine_handle<> handle,
-                                std::shared_ptr<StringOpt> &out) noexcept {
-
-  if (id != 0) {
-    std::unique_lock lock(this->_mutex);
-    this->_pending.emplace(id, Event(handle, out, id));
-  } else
-    this->_readQueue.enqueue(Event(handle, out, id));
+                                const std::coroutine_handle<> handle) noexcept {
 
   this->_pendingReads.fetch_add(1, std::memory_order_seq_cst);
+  {
+    std::unique_lock lock(this->_mutex);
+    if (id == 0)
+      this->_readQueue.enqueue(Event<StringOpt>(handle, id));
+    else {
+      auto it = this->_pending.find(id);
+      if (it == this->_pending.end())
+        this->_pending.try_emplace(id, handle, id);
+      else
+        it->second._handle = handle;
+    }
+  }
 
   ThreadPool::getPool().enqueue([this, fd]() { this->readSocketCoro(fd); });
 }
-// std::shared_future<StringOpt>
-// FSCommunicator::readSocket(const int fd, const uint32_t id) noexcept {
-//   this->_pending[id] = Event{._future{}, ._promise{}, .packetSize = -1};
-// }
