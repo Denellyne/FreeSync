@@ -129,21 +129,23 @@ void FSCommunicator::writeSocketCoro(const int fd) noexcept {
 void FSCommunicator::readSocketCoro(const int fd) noexcept {
   static std::mutex mutex{};
 
-  auto failureCleanup = [this]() {
+  static const auto failureCleanup = [this]() {
     std::vector<std::coroutine_handle<>> handles;
-
     {
-      std::unique_lock readLock(this->_mutex);
+      std::scoped_lock readLock(this->_mutex, this->_readMutex);
       this->_pendingReads.store(0, std::memory_order_seq_cst);
       for (auto it = this->_pending.begin(); it != this->_pending.end();) {
-        if (it->second._handle)
+        if (it->second._handle) {
           handles.emplace_back(it->second._handle);
+          it->second._handle = nullptr;
+        }
 
         it = this->_pending.erase(it);
       }
       while (!this->_readQueue.empty()) {
         Event ev = this->_readQueue.pop();
         handles.emplace_back(ev._handle);
+        ev._handle = nullptr;
       }
     }
     for (const auto &handle : handles)
@@ -152,9 +154,10 @@ void FSCommunicator::readSocketCoro(const int fd) noexcept {
 
   if (std::unique_lock<std::mutex> lock(mutex, std::defer_lock);
       lock.try_lock()) {
+    alignas(32) std::array<unsigned char, LENGTH_SIZE> idArr;
     while (this->_pendingReads.load(std::memory_order_seq_cst) > 0) {
-      alignas(32) std::array<unsigned char, LENGTH_SIZE> idArr;
-      if (!FSProtocol::readPacket(fd, idArr.data(), LENGTH_SIZE)) {
+      std::println("read");
+      if (!FSProtocol::readPacket(fd, idArr.data(), LENGTH_SIZE)) [[unlikely]] {
         lock.unlock();
         failureCleanup();
         std::println("Error reading socket\n");
@@ -175,14 +178,13 @@ void FSCommunicator::readSocketCoro(const int fd) noexcept {
         }
         this->_pendingReads.fetch_sub(1, std::memory_order_seq_cst);
         const uint32_t id = idOpt.value();
-        std::unique_lock readLock(this->_mutex);
+        std::scoped_lock readLock(this->_mutex, this->_readMutex);
         if (auto it = this->_pending.find(id); it != this->_pending.end()) {
           it->second._queue.enqueue(std::move(opt));
           std::coroutine_handle<> handle = it->second._handle;
           it->second._handle = nullptr;
           if (handle)
             ThreadPool::getPool().enqueue([handle]() { handle.resume(); });
-          readLock.unlock();
         } else {
           Event<StringOpt> event = this->_readQueue.pop();
           event._id = id;
@@ -191,7 +193,6 @@ void FSCommunicator::readSocketCoro(const int fd) noexcept {
           event._handle = nullptr;
           this->_pending.emplace(id, std::move(event));
           ThreadPool::getPool().enqueue([handle]() { handle.resume(); });
-          readLock.unlock();
         }
       }
     }
@@ -203,14 +204,13 @@ void FSCommunicator::addPendingWrite(const int fd, uint32_t &id,
                                      SSLString &&out) noexcept {
 
   this->_writeQueue.enqueue(Event<bool>(handle, res, id, std::move(out)));
-  ThreadPool::getPool().enqueue([this, fd]() { this->writeSocketCoro(fd); });
+  this->writeSocketCoro(fd);
 }
 void FSCommunicator::addPending(const int fd, uint32_t &id,
                                 const std::coroutine_handle<> handle) noexcept {
 
-  this->_pendingReads.fetch_add(1, std::memory_order_seq_cst);
   {
-    std::unique_lock lock(this->_mutex);
+    std::scoped_lock lock(this->_mutex, this->_readMutex);
     if (id == 0)
       this->_readQueue.enqueue(Event<StringOpt>(handle, id));
     else {
@@ -222,5 +222,6 @@ void FSCommunicator::addPending(const int fd, uint32_t &id,
     }
   }
 
-  ThreadPool::getPool().enqueue([this, fd]() { this->readSocketCoro(fd); });
+  this->_pendingReads.fetch_add(1, std::memory_order_seq_cst);
+  this->readSocketCoro(fd);
 }

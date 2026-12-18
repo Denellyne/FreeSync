@@ -17,13 +17,9 @@ public:
     }
   }
   virtual ~IFSCommunicator() noexcept = default;
-  virtual void erase(const uint32_t id) noexcept {};
 
 protected:
   [[nodiscard]] virtual bool validationStep(const int fd) noexcept = 0;
-
-  virtual void readSocketCoro(const int fd) noexcept = 0;
-  virtual void writeSocketCoro(const int fd) noexcept = 0;
 
   virtual void addPending(const int fd, uint32_t &id,
                           std::coroutine_handle<> handle) noexcept = 0;

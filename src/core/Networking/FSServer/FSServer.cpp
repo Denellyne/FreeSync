@@ -131,7 +131,7 @@ void FSServer::run() noexcept {
 
     for (const auto &client : clientList) {
       const int fd = client->getFd();
-      if (fd < 0 || fd >= FD_SETSIZE || client->isBusy())
+      if (fd < 0 || fd >= FD_SETSIZE)
         continue;
       FD_SET(fd, &readfds);
       maxfd = std::max(fd, maxfd);
@@ -879,7 +879,7 @@ FSServer::Connection::run(std::shared_ptr<Connection> self) noexcept {
     self->_busy.store(false);
     FSServer::Connection::interpretCommand(self, std::move(commandOpt.value()),
                                            id);
-    FSCommunicator::getCommunicator().erase(id);
+    FSCommunicator::getCommunicator().erase(self->_fd, id);
   }
   self->_busy.store(false);
 }

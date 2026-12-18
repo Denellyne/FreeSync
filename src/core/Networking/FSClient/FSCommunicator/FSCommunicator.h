@@ -3,6 +3,8 @@
 #include "../../IFSCommunicator.h"
 #include <coroutine>
 #include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <unordered_map>
 
 class FSCommunicator final : public IFSCommunicator {
@@ -18,8 +20,8 @@ public:
   }
   [[nodiscard]] bool init(const int fd) noexcept override;
 
-  void erase(const uint32_t id) noexcept override {
-    std::unique_lock lock(this->_mutex);
+  void erase(const uint32_t id) noexcept {
+    std::scoped_lock lock(this->_mutex, this->_readMutex);
     auto it = this->_pending.find(id);
     if (it != this->_pending.end())
       this->_pending.erase(it);
@@ -48,7 +50,7 @@ public:
     uint32_t &_id;
     int _fd;
     constexpr bool await_ready() const noexcept {
-      std::unique_lock lock(FSCommunicator::_mutex);
+      std::scoped_lock lock(FSCommunicator::_readMutex, FSCommunicator::_mutex);
       const auto it = FSCommunicator::_pending.find(this->_id);
       if (_id == 0 || it == FSCommunicator::_pending.end())
         return false;
@@ -59,8 +61,11 @@ public:
       return false;
     }
     constexpr StringOpt await_resume() noexcept {
-      std::unique_lock lock(FSCommunicator::_mutex);
-      return FSCommunicator::_pending.find(this->_id)->second._queue.pop();
+      std::shared_lock lock(FSCommunicator::_readMutex);
+      auto it = FSCommunicator::_pending.find(this->_id);
+      if (it == FSCommunicator::_pending.end() || it->second._queue.empty())
+        return std::nullopt;
+      return it->second._queue.pop();
     }
     void await_suspend(std::coroutine_handle<> handle) noexcept {
       FSCommunicator::getCommunicator().addPending(this->_fd, this->_id,
@@ -78,14 +83,15 @@ public:
 protected:
   inline static std::atomic_uint32_t _pendingReads = 0;
   inline static std::mutex _mutex;
+  inline static std::shared_mutex _readMutex;
   inline static FSQueue<Event<StringOpt>> _readQueue;
   inline static FSQueue<Event<bool>> _writeQueue;
   inline static std::unordered_map<uint32_t, Event<StringOpt>> _pending;
   [[nodiscard]] bool validationStep(const int fd) noexcept override;
   [[nodiscard]] bool switchAES(const int fd) noexcept;
 
-  void readSocketCoro(const int fd) noexcept override;
-  void writeSocketCoro(const int fd) noexcept override;
+  void readSocketCoro(const int fd) noexcept;
+  void writeSocketCoro(const int fd) noexcept;
 
   void addPending(const int fd, uint32_t &id,
                   std::coroutine_handle<> handle) noexcept override;
